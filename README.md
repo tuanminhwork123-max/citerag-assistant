@@ -1,0 +1,3 @@
+# CiteRAG Assistant
+
+Initializing repository.
