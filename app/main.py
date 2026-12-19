@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +11,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.ingestor import ALLOWED_EXTENSIONS, MAX_FILE_SIZE_BYTES, ingest_document
+from app.ingestor import MAX_FILE_SIZE_BYTES, ingest_document, validate_filename
 from app.models import AnswerResponse, AskRequest, DocumentInfo
 from app.retriever import HybridIndex
 from app.synthesizer import answer_question
@@ -87,47 +88,49 @@ def create_app() -> FastAPI:
         status_code=status.HTTP_201_CREATED,
     )
     async def upload_document(file: UploadFile = File(...)) -> DocumentInfo:
-        filename = (file.filename or "").strip()
-        if not filename:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Uploaded file must include a filename.",
-            )
-
-        ext = Path(filename).suffix.lower()
-        if ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported file extension '{ext or 'none'}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}.",
-            )
-
-        file_bytes = await file.read()
-        if not file_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Uploaded file is empty.",
-            )
-        if len(file_bytes) > MAX_FILE_SIZE_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Uploaded file exceeds the 10 MB limit.",
-            )
-
         try:
-            doc_info, chunks = ingest_document(file_bytes, filename)
+            safe_name, _ = validate_filename(file.filename or "")
+        except ValueError as exc:
+            await file.close()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        chunks_buf = bytearray()
+        try:
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                chunks_buf.extend(chunk)
+                if len(chunks_buf) > MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Uploaded file exceeds the {MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB limit.",
+                    )
+        finally:
+            await file.close()
+
+        file_bytes = bytes(chunks_buf)
+        chunks_buf.clear()
+
+        kb_index: HybridIndex = application.state.index
+        try:
+            doc_info, chunks = await asyncio.to_thread(
+                ingest_document, file_bytes, safe_name
+            )
+            return await asyncio.to_thread(kb_index.add_document, doc_info, chunks)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
 
-        kb_index: HybridIndex = application.state.index
-        return kb_index.add_document(doc_info, chunks)
-
     @application.delete("/api/documents/{doc_id}")
     async def delete_document(doc_id: str) -> dict[str, object]:
         kb_index: HybridIndex = application.state.index
-        removed = kb_index.remove_document(doc_id)
+        removed = await asyncio.to_thread(kb_index.remove_document, doc_id)
         if not removed:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

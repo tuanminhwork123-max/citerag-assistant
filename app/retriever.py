@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,7 +22,10 @@ from app.models import DocumentChunk, DocumentInfo
 # Guardrail thresholds (calibrated for enterprise handbook / technical spec Q&A)
 ABSTENTION_THRESHOLD: float = 0.26
 MIN_CORPUS_COVERAGE: float = 0.42
-MIN_CHUNK_SCORE: float = 0.16
+
+# In-memory capacity limits to stay comfortably inside 512 MB free-tier containers
+MAX_DOCUMENTS: int = 20
+MAX_TOTAL_CHUNKS: int = 2000
 
 STOPWORDS: frozenset[str] = frozenset(
     {
@@ -250,87 +254,154 @@ class RetrievalResult:
     reason: str
 
 
+@dataclass(frozen=True)
+class _IndexState:
+    """Immutable snapshot of indexed documents and retrieval structures."""
+
+    documents: dict[str, DocumentInfo]
+    chunks: tuple[DocumentChunk, ...]
+    chunk_tokens: tuple[tuple[str, ...], ...]
+    chunk_token_sets: tuple[frozenset[str], ...]
+    token_df: dict[str, int]
+    bm25: BM25Okapi | None
+    vectorizer: TfidfVectorizer | None
+    tfidf_matrix: object
+
+
 class HybridIndex:
     """In-memory hybrid BM25 + TF-IDF cosine retrieval index with abstention guardrails."""
 
     def __init__(self) -> None:
-        self._documents: dict[str, DocumentInfo] = {}
-        self._chunks: list[DocumentChunk] = []
-        self._chunk_tokens: list[list[str]] = []
-        self._chunk_token_sets: list[frozenset[str]] = []
-        self._token_df: dict[str, int] = {}
-        self._bm25: BM25Okapi | None = None
-        self._vectorizer: TfidfVectorizer | None = None
-        self._tfidf_matrix = None
+        self._write_lock = threading.Lock()
+        self._state = _IndexState(
+            documents={},
+            chunks=(),
+            chunk_tokens=(),
+            chunk_token_sets=(),
+            token_df={},
+            bm25=None,
+            vectorizer=None,
+            tfidf_matrix=None,
+        )
 
-    def _rebuild_indices(self) -> None:
-        """Rebuild BM25, TF-IDF, and document-frequency tables after corpus changes."""
-        self._chunk_tokens = [tokenize_for_bm25(c.text) for c in self._chunks]
-        self._chunk_token_sets = [frozenset(toks) for toks in self._chunk_tokens]
+    @staticmethod
+    def _build_state(
+        documents: dict[str, DocumentInfo],
+        chunks: list[DocumentChunk],
+    ) -> _IndexState:
+        """Build a new immutable index snapshot without mutating live state."""
+        chunk_tuple = tuple(chunks)
+        chunk_tokens = tuple(tuple(tokenize_for_bm25(c.text)) for c in chunk_tuple)
+        chunk_token_sets = tuple(frozenset(toks) for toks in chunk_tokens)
 
         df: dict[str, int] = {}
-        for token_set in self._chunk_token_sets:
+        for token_set in chunk_token_sets:
             for tok in token_set:
                 df[tok] = df.get(tok, 0) + 1
-        self._token_df = df
 
-        if not self._chunks:
-            self._bm25 = None
-            self._vectorizer = None
-            self._tfidf_matrix = None
-            return
+        if not chunk_tuple:
+            return _IndexState(
+                documents=documents,
+                chunks=chunk_tuple,
+                chunk_tokens=chunk_tokens,
+                chunk_token_sets=chunk_token_sets,
+                token_df=df,
+                bm25=None,
+                vectorizer=None,
+                tfidf_matrix=None,
+            )
 
         # BM25 requires non-empty token lists; keep a sentinel if a chunk had only stopwords
-        safe_corpus = [toks if toks else ["__empty__"] for toks in self._chunk_tokens]
-        self._bm25 = BM25Okapi(safe_corpus)
+        safe_corpus = [list(toks) if toks else ["__empty__"] for toks in chunk_tokens]
+        bm25 = BM25Okapi(safe_corpus)
 
-        corpus_texts = [c.text for c in self._chunks]
-        vectorizer = TfidfVectorizer(
+        corpus_texts = [c.text for c in chunk_tuple]
+        vectorizer: TfidfVectorizer | None = None
+        tfidf_matrix: object = None
+        primary = TfidfVectorizer(
             ngram_range=(1, 2),
             stop_words="english",
             sublinear_tf=True,
             token_pattern=r"(?u)\b[a-zA-Z0-9][a-zA-Z0-9_-]+\b",
         )
         try:
-            self._tfidf_matrix = vectorizer.fit_transform(corpus_texts)
-            self._vectorizer = vectorizer
+            tfidf_matrix = primary.fit_transform(corpus_texts)
+            vectorizer = primary
         except ValueError:
-            # Fallback if corpus contains only English stopwords
-            fallback = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
-            self._tfidf_matrix = fallback.fit_transform(corpus_texts)
-            self._vectorizer = fallback
+            # Fallback if corpus contains only English stopwords or single-character tokens
+            fallback = TfidfVectorizer(
+                ngram_range=(1, 2),
+                sublinear_tf=True,
+                token_pattern=r"(?u)\b\w+\b",
+            )
+            try:
+                tfidf_matrix = fallback.fit_transform(corpus_texts)
+                vectorizer = fallback
+            except ValueError:
+                vectorizer = None
+                tfidf_matrix = None
+
+        return _IndexState(
+            documents=documents,
+            chunks=chunk_tuple,
+            chunk_tokens=chunk_tokens,
+            chunk_token_sets=chunk_token_sets,
+            token_df=df,
+            bm25=bm25,
+            vectorizer=vectorizer,
+            tfidf_matrix=tfidf_matrix,
+        )
 
     def add_document(self, doc_info: DocumentInfo, chunks: list[DocumentChunk]) -> DocumentInfo:
-        """Add an ingested document and its chunks to the index."""
-        self._documents[doc_info.doc_id] = doc_info
-        self._chunks.extend(chunks)
-        self._rebuild_indices()
-        return doc_info
+        """Add an ingested document and its chunks to the index atomically."""
+        with self._write_lock:
+            current = self._state
+            if len(current.documents) >= MAX_DOCUMENTS:
+                raise ValueError(
+                    f"Document limit reached ({MAX_DOCUMENTS} documents max). "
+                    "Remove an existing document before uploading another."
+                )
+            if len(current.chunks) + len(chunks) > MAX_TOTAL_CHUNKS:
+                raise ValueError(
+                    f"Knowledge base size limit exceeded ({MAX_TOTAL_CHUNKS} sections max). "
+                    "Upload a smaller document or remove existing documents."
+                )
+            new_documents = dict(current.documents)
+            new_documents[doc_info.doc_id] = doc_info
+            new_chunks = list(current.chunks) + list(chunks)
+            self._state = self._build_state(new_documents, new_chunks)
+            return doc_info
 
     def remove_document(self, doc_id: str) -> bool:
-        """Remove a document and all of its chunks from the index."""
-        if doc_id not in self._documents:
-            return False
-        del self._documents[doc_id]
-        self._chunks = [c for c in self._chunks if c.doc_id != doc_id]
-        self._rebuild_indices()
-        return True
+        """Remove a document and all of its chunks from the index atomically."""
+        with self._write_lock:
+            current = self._state
+            if doc_id not in current.documents:
+                return False
+            new_documents = {k: v for k, v in current.documents.items() if k != doc_id}
+            new_chunks = [c for c in current.chunks if c.doc_id != doc_id]
+            self._state = self._build_state(new_documents, new_chunks)
+            return True
 
     def list_documents(self) -> list[DocumentInfo]:
         """Return all currently indexed documents in insertion order."""
-        return list(self._documents.values())
-
-    def get_document(self, doc_id: str) -> DocumentInfo | None:
-        return self._documents.get(doc_id)
+        return list(self._state.documents.values())
 
     @property
     def chunk_count(self) -> int:
-        return len(self._chunks)
+        return len(self._state.chunks)
 
     def search(self, query: str, top_k: int = 3) -> RetrievalResult:
         """Retrieve top_k grounded chunks or abstain cleanly when query is unsupported."""
+        state = self._state
         cleaned_query = (query or "").strip()
-        if not cleaned_query or not self._chunks or self._bm25 is None or self._vectorizer is None:
+        if (
+            not cleaned_query
+            or not state.chunks
+            or state.bm25 is None
+            or state.vectorizer is None
+            or state.tfidf_matrix is None
+        ):
             return RetrievalResult(
                 hits=[],
                 abstained=True,
@@ -348,17 +419,17 @@ class HybridIndex:
                 reason="Query lacks substantive topic terms.",
             )
 
-        num_chunks = len(self._chunks)
+        num_chunks = len(state.chunks)
 
         # Compute IDF rarity weight per substantive query token.
         # Out-of-vocabulary tokens (df == 0) receive maximum weight so missing
         # core topic words (e.g., "cryptocurrency", "trading") strongly penalize coverage.
         def token_weight(tok: str) -> float:
-            df = self._token_df.get(tok, 0)
+            df = state.token_df.get(tok, 0)
             return math.log((num_chunks + 1.0) / (df + 1.0)) + 0.25
 
         total_query_weight = sum(token_weight(t) for t in substantive_tokens)
-        in_vocab_tokens = [t for t in substantive_tokens if self._token_df.get(t, 0) > 0]
+        in_vocab_tokens = [t for t in substantive_tokens if state.token_df.get(t, 0) > 0]
         corpus_coverage = (
             sum(token_weight(t) for t in in_vocab_tokens) / total_query_weight
             if total_query_weight > 0
@@ -378,14 +449,14 @@ class HybridIndex:
             )
 
         # Lexical BM25 scoring
-        raw_bm25_scores = np.asarray(self._bm25.get_scores(query_bm25_tokens), dtype=float)
+        raw_bm25_scores = np.asarray(state.bm25.get_scores(query_bm25_tokens), dtype=float)
         # TF-IDF (unigram + bigram) cosine similarity
-        query_vec = self._vectorizer.transform([cleaned_query])
-        tfidf_scores = cosine_similarity(query_vec, self._tfidf_matrix).ravel()
+        query_vec = state.vectorizer.transform([cleaned_query])
+        tfidf_scores = cosine_similarity(query_vec, state.tfidf_matrix).ravel()
 
         scored_candidates: list[ScoredChunk] = []
-        for idx, chunk in enumerate(self._chunks):
-            chunk_set = self._chunk_token_sets[idx]
+        for idx, chunk in enumerate(state.chunks):
+            chunk_set = state.chunk_token_sets[idx]
             matched = tuple(t for t in substantive_tokens if t in chunk_set)
             if not matched:
                 continue
@@ -430,7 +501,7 @@ class HybridIndex:
         specific_matches_union: set[str] = set()
         for cand in scored_candidates[: max(top_k, 3)]:
             for tok in cand.matched_tokens:
-                if self._token_df.get(tok, 0) <= ubiquitous_limit or num_chunks <= 2:
+                if state.token_df.get(tok, 0) <= ubiquitous_limit or num_chunks <= 2:
                     specific_matches_union.add(tok)
 
         if not specific_matches_union and top_hit.tfidf_score < 0.25:

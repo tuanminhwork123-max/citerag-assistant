@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import httpx
@@ -9,7 +10,7 @@ import pytest
 import respx
 from fastapi.testclient import TestClient
 
-from app.ingestor import ingest_document
+from app.ingestor import MAX_FILE_SIZE_BYTES, ingest_document
 from app.main import create_app
 from app.retriever import HybridIndex
 from app.synthesizer import GEMINI_ENDPOINT, answer_question
@@ -249,3 +250,174 @@ async def test_optional_gemini_synthesis_and_guardrail_bypass_protection() -> No
         assert grounded_res.engine.startswith("gemini-rag")
         assert "USD 75" in grounded_res.answer
         assert route.call_count == 1
+        sent_request = route.calls[0].request
+        assert sent_request.headers.get("x-goog-api-key") == "test-fake-key"
+        assert "key" not in sent_request.url.params
+
+
+def test_upload_rejects_oversized_file_with_413(client: TestClient) -> None:
+    oversized = b"a" * (MAX_FILE_SIZE_BYTES + 1)
+    res = client.post(
+        "/api/documents/upload",
+        files={"file": ("huge.txt", oversized, "text/plain")},
+    )
+    assert res.status_code == 413
+
+
+def test_upload_rejects_corrupted_pdf_binary_non_utf8_and_symbol_only(client: TestClient) -> None:
+    bad_pdf = client.post(
+        "/api/documents/upload",
+        files={"file": ("broken.pdf", b"%PDF-1.4\nnot-a-valid-pdf", "application/pdf")},
+    )
+    assert bad_pdf.status_code == 400
+
+    binary_txt = client.post(
+        "/api/documents/upload",
+        files={"file": ("bin.txt", b"hello\x00world", "text/plain")},
+    )
+    assert binary_txt.status_code == 400
+
+    non_utf8 = client.post(
+        "/api/documents/upload",
+        files={"file": ("latin1.md", b"\xff\xfeinvalid-utf8", "text/markdown")},
+    )
+    assert non_utf8.status_code == 400
+
+    symbol_only = client.post(
+        "/api/documents/upload",
+        files={"file": ("symbols.txt", b"--- \n a b c \n ***", "text/plain")},
+    )
+    assert symbol_only.status_code == 400
+
+    # Verify index remains healthy and all existing docs can be deleted cleanly
+    for doc in client.get("/api/documents").json():
+        del_res = client.delete(f"/api/documents/{doc['doc_id']}")
+        assert del_res.status_code == 200
+    assert client.get("/api/health").json()["documents_indexed"] == 0
+
+
+def test_upload_enforces_pdf_page_limit_and_corpus_caps(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.ingestor as ingestor_mod
+    import app.retriever as retriever_mod
+
+    # 1. PDF page cap (sample PDF has 4 pages)
+    monkeypatch.setattr(ingestor_mod, "MAX_PDF_PAGES", 2)
+    pdf_bytes = (SAMPLES_DIR / PDF_FILENAME).read_bytes()
+    too_many_pages = client.post(
+        "/api/documents/upload",
+        files={"file": ("big_handbook.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert too_many_pages.status_code == 400
+    assert "pages" in too_many_pages.json()["detail"].lower()
+
+    # 2. Corpus document count cap (2 sample docs already seeded)
+    monkeypatch.setattr(retriever_mod, "MAX_DOCUMENTS", 2)
+    over_doc_cap = client.post(
+        "/api/documents/upload",
+        files={
+            "file": (
+                "extra.txt",
+                b"Additional enterprise policy about quarterly compliance reviews.",
+                "text/plain",
+            )
+        },
+    )
+    assert over_doc_cap.status_code == 400
+    assert "limit" in over_doc_cap.json()["detail"].lower()
+
+    # 3. Corpus chunk count cap
+    monkeypatch.setattr(retriever_mod, "MAX_DOCUMENTS", 20)
+    monkeypatch.setattr(retriever_mod, "MAX_TOTAL_CHUNKS", 1)
+    over_chunk_cap = client.post(
+        "/api/documents/upload",
+        files={
+            "file": (
+                "extra_chunks.txt",
+                b"Enterprise retention policy for financial reconciliation records.",
+                "text/plain",
+            )
+        },
+    )
+    assert over_chunk_cap.status_code == 400
+    assert "limit" in over_chunk_cap.json()["detail"].lower()
+
+
+def test_delete_missing_document_returns_404(client: TestClient) -> None:
+    res = client.delete("/api/documents/does-not-exist")
+    assert res.status_code == 404
+
+
+def test_api_prose_starting_with_http_methods_is_preserved(client: TestClient) -> None:
+    api_doc = (
+        "# Billing API Guide\n\n"
+        "GET /v2/billing returns the monthly invoice summary and tax breakdown for enterprise workspaces.\n\n"
+        "```http\n"
+        "GET /v2/billing HTTP/1.1\n"
+        "Authorization: Bearer secret_example_token\n"
+        "```\n"
+    ).encode("utf-8")
+
+    up_res = client.post(
+        "/api/documents/upload",
+        files={"file": ("Billing_API_Guide.md", api_doc, "text/markdown")},
+    )
+    assert up_res.status_code == 201
+
+    ask_res = client.post(
+        "/api/ask",
+        json={"question": "What does GET /v2/billing return?", "top_k": 3},
+    )
+    assert ask_res.status_code == 200
+    data = ask_res.json()
+    assert data["abstained"] is False
+    assert "monthly invoice summary" in data["answer"]
+    assert "secret_example_token" not in data["answer"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure_mode", ["429", "500", "timeout"])
+async def test_gemini_error_falls_back_without_leaking_api_key(
+    failure_mode: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "AIza-SUPER-SECRET-DO-NOT-LOG-9999"
+    index = HybridIndex()
+    pdf_path = SAMPLES_DIR / PDF_FILENAME
+    info, chunks = ingest_document(pdf_path.read_bytes(), PDF_FILENAME)
+    index.add_document(info, chunks)
+
+    with caplog.at_level(logging.WARNING, logger="app.synthesizer"):
+        with respx.mock(assert_all_called=True) as router:
+            if failure_mode == "429":
+                route = router.post(GEMINI_ENDPOINT).mock(
+                    return_value=httpx.Response(429, json={"error": {"message": "Quota exceeded"}})
+                )
+            elif failure_mode == "500":
+                route = router.post(GEMINI_ENDPOINT).mock(
+                    return_value=httpx.Response(500, text="Internal Server Error")
+                )
+            else:
+                route = router.post(GEMINI_ENDPOINT).mock(
+                    side_effect=httpx.ReadTimeout("Timed out waiting for Gemini")
+                )
+
+            res = await answer_question(
+                "daily meal reimbursement cap",
+                index=index,
+                api_key=secret_key,
+                prefer_llm=True,
+            )
+
+    assert route.call_count == 1
+    sent_request = route.calls[0].request
+    assert sent_request.headers.get("x-goog-api-key") == secret_key
+    assert "key" not in sent_request.url.params
+
+    assert res.abstained is False
+    assert res.engine == "hybrid-extractive"
+    assert "75" in res.answer
+    assert caplog.records, "Expected warning log on Gemini failure"
+    assert secret_key not in caplog.text

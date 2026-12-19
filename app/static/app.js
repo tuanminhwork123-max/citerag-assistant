@@ -46,10 +46,27 @@
     citationCountBadge: document.getElementById("citation-count-badge"),
   };
 
+  const HTML_ESCAPE_MAP = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  };
+
   function escapeHtml(text) {
-    const div = document.createElement("div");
-    div.textContent = text == null ? "" : String(text);
-    return div.innerHTML;
+    return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+  }
+
+  function extractErrorMessage(data, fallback) {
+    if (!data || data.detail == null) return fallback;
+    if (typeof data.detail === "string") return data.detail || fallback;
+    if (Array.isArray(data.detail) && data.detail.length > 0) {
+      const first = data.detail[0];
+      if (typeof first === "string") return first;
+      if (first && typeof first.msg === "string") return first.msg;
+    }
+    return fallback;
   }
 
   function formatDocFilename(filename) {
@@ -60,15 +77,26 @@
     return formatDocFilename(filename).replace(/\.(pdf|md|txt)$/i, "");
   }
 
-  function formatInlineAnswer(answerText, turnId) {
+  function formatInlineAnswer(answerText, turnId, citations) {
+    const validIndices = new Set(
+      Array.isArray(citations) ? citations.map((c) => Number(c.index)) : []
+    );
     const escaped = escapeHtml(answerText);
-    const withCode = escaped.replace(/`([^`]+)`/g, "<code>$1</code>");
-    const withBold = withCode.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    return withBold.replace(/\[(\d+)\]/g, (_match, num) => {
-      const idx = Number(num);
-      const isActive = state.activeTurnId === turnId && state.activeCitationIndex === idx;
-      return `<button type="button" class="inline-cite-btn${isActive ? " active" : ""}" data-turn-id="${escapeHtml(turnId)}" data-cite-idx="${idx}" title="View source quote [${idx}]" aria-label="View source quote ${idx}">[${idx}]</button>`;
-    });
+    return escaped
+      .split(/(`[^`]+`)/g)
+      .map((part) => {
+        if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+          return `<code>${part.slice(1, -1)}</code>`;
+        }
+        const withBold = part.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        return withBold.replace(/\[(\d+)\]/g, (match, num) => {
+          const idx = Number(num);
+          if (!validIndices.has(idx)) return match;
+          const isActive = state.activeTurnId === turnId && state.activeCitationIndex === idx;
+          return `<button type="button" class="inline-cite-btn${isActive ? " active" : ""}" data-turn-id="${escapeHtml(turnId)}" data-cite-idx="${idx}" title="View source quote [${idx}]" aria-label="View source quote ${idx}">[${idx}]</button>`;
+        });
+      })
+      .join("");
   }
 
   async function refreshHealthAndDocuments() {
@@ -139,7 +167,7 @@
       .join("");
   }
 
-  function renderChat() {
+  function renderChat({ scrollToBottom = false } = {}) {
     if (!els.chatFeed) return;
 
     if (!state.turns.length) {
@@ -180,7 +208,7 @@
             : "";
 
         const answerBodyHtml = isGrounded
-          ? `<div class="answer-prose">${formatInlineAnswer(res.answer, turn.id)}</div>`
+          ? `<div class="answer-prose">${formatInlineAnswer(res.answer, turn.id, res.citations)}</div>`
           : res.isError
             ? `<div class="answer-prose answer-abstained">${escapeHtml(res.answer)}</div>`
             : `<div class="answer-prose answer-abstained">${escapeHtml(ABSTENTION_MESSAGE)}</div>`;
@@ -200,7 +228,9 @@
       })
       .join("");
 
-    els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
+    if (scrollToBottom) {
+      els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
+    }
   }
 
   function renderInspector() {
@@ -260,7 +290,7 @@
     els.inspectorBody.innerHTML = cardsHtml;
   }
 
-  function selectCitation(turnId, citationIndex) {
+  function selectCitation(turnId, citationIndex, { restoreInspectorFocus = false } = {}) {
     state.activeTurnId = turnId;
     state.activeCitationIndex = citationIndex;
     renderChat();
@@ -271,6 +301,9 @@
       : null;
     if (targetCard) {
       targetCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      if (restoreInspectorFocus) {
+        targetCard.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -315,7 +348,7 @@
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || "Unable to answer question.");
+        throw new Error(extractErrorMessage(data, "Unable to answer question."));
       }
 
       const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -329,7 +362,7 @@
         state.activeCitationIndex = 1;
       }
 
-      renderChat();
+      renderChat({ scrollToBottom: true });
       renderInspector();
     } catch (error) {
       const turnId = `turn-err-${Date.now()}`;
@@ -346,7 +379,7 @@
           citations: [],
         },
       });
-      renderChat();
+      renderChat({ scrollToBottom: true });
     } finally {
       setAskBusy(false);
     }
@@ -370,7 +403,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || "Upload failed");
+        throw new Error(extractErrorMessage(data, "Upload failed"));
       }
       if (els.uploadStatus) {
         const pageLabel = data.page_count === 1 ? "1 page" : `${data.page_count} pages`;
@@ -398,7 +431,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || "Failed to remove document.");
+        throw new Error(extractErrorMessage(data, "Failed to remove document."));
       }
       if (els.uploadStatus) {
         els.uploadStatus.className = "upload-status";
@@ -435,6 +468,7 @@
 
   document.querySelectorAll(".prompt-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
+      if (state.busy) return;
       const q = chip.getAttribute("data-question");
       if (q) {
         if (els.questionInput) els.questionInput.value = "";
@@ -446,7 +480,9 @@
   if (els.askForm) {
     els.askForm.addEventListener("submit", (e) => {
       e.preventDefault();
+      if (state.busy) return;
       const q = els.questionInput ? els.questionInput.value : "";
+      if (!q.trim()) return;
       if (els.questionInput) els.questionInput.value = "";
       askQuestion(q);
     });
@@ -498,7 +534,7 @@
       if (card && state.activeTurnId) {
         e.preventDefault();
         const citeIdx = Number(card.getAttribute("data-inspector-cite"));
-        selectCitation(state.activeTurnId, citeIdx);
+        selectCitation(state.activeTurnId, citeIdx, { restoreInspectorFocus: true });
       }
     });
   }

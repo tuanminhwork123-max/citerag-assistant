@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -23,22 +24,27 @@ GEMINI_ENDPOINT = (
 )
 
 
+_PAGE_BANNER_RE = re.compile(r"(?m)^[^.!?\n]*\|\s*Page\s+\d+(?:\s+of\s+\d+)?\s*$")
+
+
+def _strip_footer_noise(text: str) -> str:
+    """Remove repetitive PDF page headers/footers from citation excerpts for clean UI display."""
+    cleaned = _PAGE_BANNER_RE.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned
+
+
 def _split_sentences(text: str) -> list[str]:
     """Split chunk text into clean readable sentences for extractive synthesis."""
-    # Remove markdown code fences and heading prefixes for prose readability
-    cleaned = re.sub(r"```[a-zA-Z0-9]*\n?", "", text)
-    cleaned = cleaned.replace("```", "")
+    # Remove full fenced code blocks and page header/footer banners before sentence splitting
+    cleaned = re.sub(r"```[\s\S]*?```", "", _strip_footer_noise(text))
+    cleaned = re.sub(r"```[a-zA-Z0-9_-]*", "", cleaned)
     paragraphs = [p.strip() for p in cleaned.split("\n\n") if p.strip()]
     sentences: list[str] = []
     for para in paragraphs:
         # Skip pure section title lines (e.g., "Section 2 — ..." or "## API Rate Limits")
         if para.startswith("#") or re.match(r"^Section\s+\d+\b", para):
-            continue
-        if "NovaTech Operations Handbook (2026 Edition)" in para:
-            continue
-        if "Confidential | Page" in para:
-            continue
-        if para.startswith(("POST ", "GET ", "Content-Type:", "X-CloudFlow-Signature:", "X-Idempotency-Key:")):
             continue
         parts = re.split(r"(?<=[.!?])\s+", para)
         for part in parts:
@@ -46,23 +52,6 @@ def _split_sentences(text: str) -> list[str]:
             if len(s) >= 20:
                 sentences.append(s)
     return sentences
-
-
-def _strip_footer_noise(text: str) -> str:
-    """Remove repetitive PDF page headers/footers from citation excerpts for clean UI display."""
-    cleaned = re.sub(
-        r"NovaTech Internal Operations Handbook 2026\s*[-—]\s*Confidential\s*\|\s*Page\s+\d+\s+of\s+\d+",
-        "",
-        text,
-    )
-    cleaned = re.sub(
-        r"NovaTech Operations Handbook \(2026 Edition\)\s*\|\s*Page\s+\d+",
-        "",
-        cleaned,
-    )
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
-    return cleaned
 
 
 def _build_excerpt(chunk_text: str, query_tokens: set[str], max_chars: int = 360) -> str:
@@ -205,7 +194,7 @@ async def _synthesize_with_gemini(
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.post(
                 GEMINI_ENDPOINT,
-                params={"key": api_key},
+                headers={"x-goog-api-key": api_key},
                 json=payload,
             )
             response.raise_for_status()
@@ -216,8 +205,18 @@ async def _synthesize_with_gemini(
             parts = candidates[0].get("content", {}).get("parts") or []
             text = "".join(p.get("text", "") for p in parts).strip()
             return text or None
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Gemini synthesis failed (%s, status=%s); falling back to hybrid-extractive.",
+            type(exc).__name__,
+            exc.response.status_code,
+        )
+        return None
     except Exception as exc:
-        logger.warning("Gemini synthesis failed; falling back to hybrid-extractive: %s", exc)
+        logger.warning(
+            "Gemini synthesis failed (%s); falling back to hybrid-extractive.",
+            type(exc).__name__,
+        )
         return None
 
 
@@ -229,7 +228,7 @@ async def answer_question(
     prefer_llm: bool = False,
 ) -> AnswerResponse:
     """Retrieve grounded chunks, enforce abstention guardrail, and synthesize cited answer."""
-    retrieval = index.search(question, top_k=top_k)
+    retrieval = await asyncio.to_thread(index.search, question, top_k=top_k)
 
     if retrieval.abstained or not retrieval.hits:
         return AnswerResponse(
