@@ -357,7 +357,7 @@
       if (!data.abstained && Array.isArray(data.citations) && data.citations.length > 0) {
         state.activeTurnId = turnId;
         state.activeCitationIndex = data.citations[0].index;
-      } else if (!preserveInspectorOnAbstain && !state.activeTurnId) {
+      } else if (!preserveInspectorOnAbstain) {
         state.activeTurnId = turnId;
         state.activeCitationIndex = 1;
       }
@@ -379,7 +379,12 @@
           citations: [],
         },
       });
+      if (!preserveInspectorOnAbstain) {
+        state.activeTurnId = turnId;
+        state.activeCitationIndex = 1;
+      }
       renderChat({ scrollToBottom: true });
+      renderInspector();
     } finally {
       setAskBusy(false);
     }
@@ -510,6 +515,7 @@
 
       const card = e.target.closest("[data-card-turn-id]");
       if (card) {
+        if (window.getSelection && window.getSelection().toString()) return;
         const turnId = card.getAttribute("data-card-turn-id");
         const turn = state.turns.find((t) => t.id === turnId);
         if (turn && !turn.response.abstained && Array.isArray(turn.response.citations) && turn.response.citations.length) {

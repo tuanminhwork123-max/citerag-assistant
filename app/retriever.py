@@ -533,17 +533,20 @@ class HybridIndex:
         covered_tokens: set[str] = set()
         page_covered_tokens: dict[tuple[str, int], set[str]] = {}
         remaining = list(eligible)
+        needs_sort = False
+
+        def marginal_rank(cand: ScoredChunk) -> float:
+            new_tokens = [t for t in cand.matched_tokens if t not in covered_tokens]
+            novelty_bonus = 0.22 * (len(new_tokens) / max(1, len(substantive_tokens)))
+            return cand.score + novelty_bonus
 
         while remaining and len(selected) < top_k:
             if not selected:
                 best = remaining.pop(0)
             else:
-                def marginal_rank(cand: ScoredChunk) -> float:
-                    new_tokens = [t for t in cand.matched_tokens if t not in covered_tokens]
-                    novelty_bonus = 0.22 * (len(new_tokens) / max(1, len(substantive_tokens)))
-                    return cand.score + novelty_bonus
-
-                remaining.sort(key=marginal_rank, reverse=True)
+                if needs_sort:
+                    remaining.sort(key=marginal_rank, reverse=True)
+                    needs_sort = False
                 best = remaining.pop(0)
 
                 new_tokens = [t for t in best.matched_tokens if t not in covered_tokens]
@@ -557,7 +560,10 @@ class HybridIndex:
                     continue
 
             selected.append(best)
+            prev_covered = len(covered_tokens)
             covered_tokens.update(best.matched_tokens)
+            if len(covered_tokens) > prev_covered:
+                needs_sort = True
             page_key = (best.chunk.doc_id, best.chunk.page_number)
             page_covered_tokens.setdefault(page_key, set()).update(best.matched_tokens)
 

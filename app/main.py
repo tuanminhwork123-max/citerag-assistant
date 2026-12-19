@@ -7,6 +7,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +19,7 @@ from app.synthesizer import answer_question
 from scripts.generate_kb_samples import MD_FILENAME, PDF_FILENAME, generate_all_samples
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 SAMPLES_DIR = ROOT_DIR / "samples"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 

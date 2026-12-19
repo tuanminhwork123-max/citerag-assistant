@@ -253,6 +253,10 @@ async def test_optional_gemini_synthesis_and_guardrail_bypass_protection() -> No
         sent_request = route.calls[0].request
         assert sent_request.headers.get("x-goog-api-key") == "test-fake-key"
         assert "key" not in sent_request.url.params
+        import json
+
+        sent_body = json.loads(sent_request.content.decode("utf-8"))
+        assert sent_body["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
 
 
 def test_upload_rejects_oversized_file_with_413(client: TestClient) -> None:
@@ -421,3 +425,99 @@ async def test_gemini_error_falls_back_without_leaking_api_key(
     assert "75" in res.answer
     assert caplog.records, "Expected warning log on Gemini failure"
     assert secret_key not in caplog.text
+
+
+def test_oversized_code_block_long_token_and_extracted_char_cap(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.ingestor as ingestor_mod
+
+    # 1. Oversized fenced code block and space-free token must stay chunk-bounded
+    long_code = "```python\n" + ("val = compute_item()\n" * 200) + "```\n\n" + ("z" * 1800)
+    _, chunks = ingest_document(long_code.encode("utf-8"), "large_snippet.md")
+    assert len(chunks) > 5
+    assert all(len(c.text) <= 800 for c in chunks)
+
+    # 2. Extracted character cap rejects both text and PDF uploads over the limit
+    monkeypatch.setattr(ingestor_mod, "MAX_EXTRACTED_CHARS", 500)
+    too_long_txt = client.post(
+        "/api/documents/upload",
+        files={"file": ("long.txt", ("policy " * 120).encode("utf-8"), "text/plain")},
+    )
+    assert too_long_txt.status_code == 400
+    assert "characters" in too_long_txt.json()["detail"].lower()
+
+    pdf_bytes = (SAMPLES_DIR / PDF_FILENAME).read_bytes()
+    too_long_pdf = client.post(
+        "/api/documents/upload",
+        files={"file": ("dense.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert too_long_pdf.status_code == 400
+    assert "characters" in too_long_pdf.json()["detail"].lower()
+
+
+def test_prose_starting_with_section_number_is_preserved(client: TestClient) -> None:
+    doc = (
+        "Section 2 requires all expense reports to be submitted within 14 days.\n\n"
+        "Other unrelated text about weather patterns and office plants.\n"
+    ).encode("utf-8")
+
+    up_res = client.post(
+        "/api/documents/upload",
+        files={"file": ("Expense_Clause.txt", doc, "text/plain")},
+    )
+    assert up_res.status_code == 201
+
+    ask_res = client.post(
+        "/api/ask",
+        json={"question": "When must expense reports be submitted?", "top_k": 3},
+    )
+    assert ask_res.status_code == 200
+    data = ask_res.json()
+    assert data["abstained"] is False
+    assert "14 days" in data["answer"]
+
+
+def test_extractive_synthesis_omits_orphan_citations_on_duplicate_sentences() -> None:
+    from app.models import DocumentChunk
+    from app.retriever import ScoredChunk
+    from app.synthesizer import _synthesize_extractive
+
+    shared = "Hardware tokens must be rotated every 90 days for all privileged accounts."
+    hit1 = ScoredChunk(
+        chunk=DocumentChunk(
+            chunk_id="d1-p1-c0",
+            doc_id="d1",
+            filename="Security_A.pdf",
+            page_number=1,
+            chunk_index=0,
+            text=shared,
+        ),
+        score=0.85,
+        bm25_score=0.8,
+        tfidf_score=0.9,
+        matched_tokens=("hardware", "token", "rotated"),
+    )
+    hit2 = ScoredChunk(
+        chunk=DocumentChunk(
+            chunk_id="d2-p2-c0",
+            doc_id="d2",
+            filename="Security_B.pdf",
+            page_number=2,
+            chunk_index=0,
+            text=shared,
+        ),
+        score=0.80,
+        bm25_score=0.75,
+        tfidf_score=0.85,
+        matched_tokens=("hardware", "token", "rotated"),
+    )
+    answer_text, citations, cited_hits = _synthesize_extractive(
+        "How often must hardware tokens be rotated?",
+        [hit1, hit2],
+    )
+    assert len(citations) == 1
+    assert len(cited_hits) == 1
+    assert "[1]" in answer_text
+    assert "[2]" not in answer_text

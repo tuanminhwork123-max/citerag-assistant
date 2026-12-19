@@ -16,12 +16,20 @@ from app.retriever import MAX_TOTAL_CHUNKS, tokenize_for_bm25
 ALLOWED_EXTENSIONS: set[str] = {".pdf", ".md", ".txt"}
 MAX_FILE_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB
 MAX_PDF_PAGES: int = 100
+MAX_EXTRACTED_CHARS: int = 1_000_000
 MAX_CHUNKS_PER_DOCUMENT: int = MAX_TOTAL_CHUNKS
 
 DEFAULT_CHUNK_SIZE: int = 550
 DEFAULT_CHUNK_OVERLAP: int = 100
 
 _PAGE_BANNER_LINE_RE = re.compile(r"^[^.!?\n]*\|\s*Page\s+\d+(?:\s+of\s+\d+)?\s*$")
+_SECTION_HEADING_RE = re.compile(r"^Section\s+\d+(?:\.\d+)*\s*[—–:\-]\s*\S")
+
+
+def is_section_heading(text: str) -> bool:
+    """Return True for standalone numbered section headings, not prose sentences."""
+    stripped = text.strip()
+    return bool(_SECTION_HEADING_RE.match(stripped)) and not stripped.endswith((".", "!", "?"))
 
 
 def validate_filename(filename: str) -> tuple[str, str]:
@@ -73,7 +81,7 @@ def _clean_page_text(raw_text: str) -> str:
         # Start a new paragraph on markdown headings, section headers, or page banners
         is_standalone = (
             line.startswith("#")
-            or bool(re.match(r"^Section\s+\d+\b", line))
+            or is_section_heading(line)
             or bool(_PAGE_BANNER_LINE_RE.match(line))
         )
         if is_standalone and buffer:
@@ -97,34 +105,48 @@ def _clean_page_text(raw_text: str) -> str:
     return cleaned.strip()
 
 
-def _split_into_sentences(text: str) -> list[str]:
-    """Split text into clean sentence units while preserving markdown/section headings."""
+def _hard_wrap(text: str, max_len: int) -> list[str]:
+    """Wrap text into pieces of at most max_len characters, slicing space-free runs."""
+    if len(text) <= max_len:
+        return [text]
+    pieces: list[str] = []
+    current: list[str] = []
+    curr_len = 0
+    for word in text.split():
+        if len(word) > max_len:
+            if current:
+                pieces.append(" ".join(current))
+                current = []
+                curr_len = 0
+            for start in range(0, len(word), max_len):
+                pieces.append(word[start : start + max_len])
+            continue
+        added = len(word) + (1 if current else 0)
+        if current and curr_len + added > max_len:
+            pieces.append(" ".join(current))
+            current = [word]
+            curr_len = len(word)
+        else:
+            current.append(word)
+            curr_len += added
+    if current:
+        pieces.append(" ".join(current))
+    return pieces
+
+
+def _split_into_sentences(text: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> list[str]:
+    """Split text into bounded sentence units while preserving headings and short code blocks."""
     segments: list[str] = []
     for paragraph in [p.strip() for p in text.split("\n\n") if p.strip()]:
-        if paragraph.startswith(("#", "```")) or re.match(r"^Section\s+\d+\b", paragraph):
-            segments.append(paragraph)
+        if paragraph.startswith(("#", "```")) or is_section_heading(paragraph):
+            segments.extend(_hard_wrap(paragraph, chunk_size))
             continue
         parts = re.split(r"(?<=[.!?])\s+", paragraph)
         for part in parts:
             part = part.strip()
             if not part:
                 continue
-            if len(part) <= DEFAULT_CHUNK_SIZE:
-                segments.append(part)
-            else:
-                words = part.split()
-                current: list[str] = []
-                curr_len = 0
-                for word in words:
-                    if curr_len + len(word) + 1 > DEFAULT_CHUNK_SIZE and current:
-                        segments.append(" ".join(current))
-                        current = [word]
-                        curr_len = len(word)
-                    else:
-                        current.append(word)
-                        curr_len += len(word) + 1
-                if current:
-                    segments.append(" ".join(current))
+            segments.extend(_hard_wrap(part, chunk_size))
     return segments
 
 
@@ -140,7 +162,7 @@ def _chunk_text(
     if len(cleaned) <= chunk_size:
         return [cleaned]
 
-    units = _split_into_sentences(cleaned)
+    units = _split_into_sentences(cleaned, chunk_size=chunk_size)
     chunks: list[str] = []
     current_units: list[str] = []
     current_len = 0
@@ -199,11 +221,18 @@ def _extract_pdf_pages(file_bytes: bytes) -> list[tuple[int, str]]:
         raise ValueError(f"PDF exceeds the maximum allowed limit of {MAX_PDF_PAGES} pages.")
 
     pages: list[tuple[int, str]] = []
+    total_chars = 0
     for idx, page in enumerate(reader.pages, start=1):
         try:
             text = page.extract_text() or ""
         except Exception as exc:
             raise ValueError(f"Failed to extract text from PDF page {idx}: {exc}") from exc
+        total_chars += len(text)
+        if total_chars > MAX_EXTRACTED_CHARS:
+            raise ValueError(
+                f"Extracted document text exceeds the maximum allowed limit of "
+                f"{MAX_EXTRACTED_CHARS:,} characters."
+            )
         pages.append((idx, text))
     return pages
 
@@ -216,6 +245,11 @@ def _extract_text_pages(file_bytes: bytes) -> list[tuple[int, str]]:
         decoded = file_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError("Text or Markdown file must be valid UTF-8 encoded.") from exc
+    if len(decoded) > MAX_EXTRACTED_CHARS:
+        raise ValueError(
+            f"Extracted document text exceeds the maximum allowed limit of "
+            f"{MAX_EXTRACTED_CHARS:,} characters."
+        )
     return [(1, decoded)]
 
 

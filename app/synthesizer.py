@@ -8,6 +8,7 @@ import re
 
 import httpx
 
+from app.ingestor import is_section_heading
 from app.models import AnswerResponse, Citation
 from app.retriever import HybridIndex, ScoredChunk, extract_substantive_tokens, tokenize_for_bm25
 
@@ -44,7 +45,7 @@ def _split_sentences(text: str) -> list[str]:
     sentences: list[str] = []
     for para in paragraphs:
         # Skip pure section title lines (e.g., "Section 2 — ..." or "## API Rate Limits")
-        if para.startswith("#") or re.match(r"^Section\s+\d+\b", para):
+        if para.startswith("#") or is_section_heading(para):
             continue
         parts = re.split(r"(?<=[.!?])\s+", para)
         for part in parts:
@@ -86,31 +87,36 @@ def _build_excerpt(chunk_text: str, query_tokens: set[str], max_chars: int = 360
     return cleaned[:max_chars].rsplit(" ", 1)[0] + "…"
 
 
-def _synthesize_extractive(question: str, hits: list[ScoredChunk]) -> tuple[str, list[Citation]]:
+def _synthesize_extractive(
+    question: str,
+    hits: list[ScoredChunk],
+) -> tuple[str, list[Citation], list[ScoredChunk]]:
     """Build a concise, deterministic grounded answer with inline [1], [2] citations."""
     query_tokens = set(extract_substantive_tokens(question))
     citations: list[Citation] = []
+    cited_hits: list[ScoredChunk] = []
     answer_parts: list[str] = []
     used_sentences: set[str] = set()
 
-    for idx, hit in enumerate(hits, start=1):
+    for hit in hits:
         chunk = hit.chunk
-        citations.append(
-            Citation(
-                index=idx,
-                doc_id=chunk.doc_id,
-                filename=chunk.filename,
-                page_number=chunk.page_number,
-                excerpt=_build_excerpt(chunk.text, query_tokens),
-                score=hit.score,
-            )
-        )
-
         sentences = _split_sentences(chunk.text)
         if not sentences:
             fallback_text = _strip_footer_noise(chunk.text)[:260].strip()
             if fallback_text:
-                answer_parts.append(f"{fallback_text} [{idx}]")
+                cite_idx = len(citations) + 1
+                citations.append(
+                    Citation(
+                        index=cite_idx,
+                        doc_id=chunk.doc_id,
+                        filename=chunk.filename,
+                        page_number=chunk.page_number,
+                        excerpt=_build_excerpt(chunk.text, query_tokens),
+                        score=hit.score,
+                    )
+                )
+                cited_hits.append(hit)
+                answer_parts.append(f"{fallback_text} [{cite_idx}]")
             continue
 
         # Score sentences in this chunk by substantive query token overlap
@@ -141,20 +147,44 @@ def _synthesize_extractive(question: str, hits: list[ScoredChunk]) -> tuple[str,
             picked_for_hit.append(sent)
 
         if picked_for_hit:
+            cite_idx = len(citations) + 1
+            citations.append(
+                Citation(
+                    index=cite_idx,
+                    doc_id=chunk.doc_id,
+                    filename=chunk.filename,
+                    page_number=chunk.page_number,
+                    excerpt=_build_excerpt(chunk.text, query_tokens),
+                    score=hit.score,
+                )
+            )
+            cited_hits.append(hit)
             combined = " ".join(picked_for_hit).rstrip()
             # Ensure inline citation appears cleanly at the end of the grounded statement
             if combined.endswith((".", "!", "?")):
-                answer_parts.append(f"{combined[:-1]} [{idx}]{combined[-1]}")
+                answer_parts.append(f"{combined[:-1]} [{cite_idx}]{combined[-1]}")
             else:
-                answer_parts.append(f"{combined} [{idx}].")
+                answer_parts.append(f"{combined} [{cite_idx}].")
 
     if not answer_parts:
-        # Defensive fallback using first citation excerpt
-        answer_text = f"{citations[0].excerpt} [1]"
+        # Defensive fallback using first hit excerpt
+        first_hit = hits[0]
+        first_chunk = first_hit.chunk
+        first_citation = Citation(
+            index=1,
+            doc_id=first_chunk.doc_id,
+            filename=first_chunk.filename,
+            page_number=first_chunk.page_number,
+            excerpt=_build_excerpt(first_chunk.text, query_tokens),
+            score=first_hit.score,
+        )
+        citations = [first_citation]
+        cited_hits = [first_hit]
+        answer_text = f"{first_citation.excerpt} [1]"
     else:
         answer_text = " ".join(answer_parts)
 
-    return answer_text, citations
+    return answer_text, citations, cited_hits
 
 
 async def _synthesize_with_gemini(
@@ -187,6 +217,7 @@ async def _synthesize_with_gemini(
         "generationConfig": {
             "temperature": 0.1,
             "maxOutputTokens": 320,
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
 
@@ -240,13 +271,13 @@ async def answer_question(
             citations=[],
         )
 
-    extractive_answer, citations = _synthesize_extractive(question, retrieval.hits)
+    extractive_answer, citations, cited_hits = _synthesize_extractive(question, retrieval.hits)
 
     if prefer_llm and api_key and api_key.strip():
         llm_answer = await _synthesize_with_gemini(
             question=question,
             citations=citations,
-            hits=retrieval.hits,
+            hits=cited_hits,
             api_key=api_key.strip(),
         )
         if llm_answer:
