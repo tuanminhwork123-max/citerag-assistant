@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: citerag-assistant
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
