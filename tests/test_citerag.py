@@ -521,3 +521,22 @@ def test_extractive_synthesis_omits_orphan_citations_on_duplicate_sentences() ->
     assert len(cited_hits) == 1
     assert "[1]" in answer_text
     assert "[2]" not in answer_text
+
+
+def test_upload_rejects_encrypted_pdf_with_400(client: TestClient) -> None:
+    import io
+    from pypdf import PdfReader, PdfWriter
+
+    reader = PdfReader(io.BytesIO((SAMPLES_DIR / PDF_FILENAME).read_bytes()))
+    writer = PdfWriter()
+    writer.add_page(reader.pages[0])
+    writer.encrypt("top-secret-password", algorithm="RC4-128")
+    buf = io.BytesIO()
+    writer.write(buf)
+
+    res = client.post(
+        "/api/documents/upload",
+        files={"file": ("locked.pdf", buf.getvalue(), "application/pdf")},
+    )
+    assert res.status_code == 400
+    assert "encrypted" in res.json()["detail"].lower()

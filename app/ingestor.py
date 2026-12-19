@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from pypdf import PdfReader
+from pypdf.errors import DependencyError, FileNotDecryptedError
 
 from app.models import DocumentChunk, DocumentInfo
 from app.retriever import MAX_TOTAL_CHUNKS, tokenize_for_bm25
@@ -212,28 +213,39 @@ def _extract_pdf_pages(file_bytes: bytes) -> list[tuple[int, str]]:
     """Extract 1-based (page_number, text) pairs from PDF bytes."""
     try:
         reader = PdfReader(io.BytesIO(file_bytes))
+        if reader.is_encrypted:
+            raise ValueError("Encrypted or password-protected PDFs are not supported.")
+        page_count = len(reader.pages)
+    except ValueError:
+        raise
+    except (FileNotDecryptedError, DependencyError) as exc:
+        raise ValueError("Encrypted or password-protected PDFs are not supported.") from exc
     except Exception as exc:
         raise ValueError(f"Unreadable or corrupted PDF file: {exc}") from exc
 
-    if not reader.pages:
+    if page_count == 0:
         raise ValueError("PDF contains no readable pages.")
-    if len(reader.pages) > MAX_PDF_PAGES:
+    if page_count > MAX_PDF_PAGES:
         raise ValueError(f"PDF exceeds the maximum allowed limit of {MAX_PDF_PAGES} pages.")
 
     pages: list[tuple[int, str]] = []
     total_chars = 0
-    for idx, page in enumerate(reader.pages, start=1):
-        try:
+    try:
+        for idx, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
-        except Exception as exc:
-            raise ValueError(f"Failed to extract text from PDF page {idx}: {exc}") from exc
-        total_chars += len(text)
-        if total_chars > MAX_EXTRACTED_CHARS:
-            raise ValueError(
-                f"Extracted document text exceeds the maximum allowed limit of "
-                f"{MAX_EXTRACTED_CHARS:,} characters."
-            )
-        pages.append((idx, text))
+            total_chars += len(text)
+            if total_chars > MAX_EXTRACTED_CHARS:
+                raise ValueError(
+                    f"Extracted document text exceeds the maximum allowed limit of "
+                    f"{MAX_EXTRACTED_CHARS:,} characters."
+                )
+            pages.append((idx, text))
+    except ValueError:
+        raise
+    except (FileNotDecryptedError, DependencyError) as exc:
+        raise ValueError("Encrypted or password-protected PDFs are not supported.") from exc
+    except Exception as exc:
+        raise ValueError(f"Unreadable or corrupted PDF file: {exc}") from exc
     return pages
 
 

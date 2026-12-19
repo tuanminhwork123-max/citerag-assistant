@@ -189,7 +189,9 @@
 
         const verdictHtml = isGrounded
           ? `<span class="verdict-badge verdict-grounded">${ICONS.shieldCheck}<span>Verified from your docs</span></span>`
-          : `<span class="verdict-badge verdict-abstained">${ICONS.shieldAlert}<span>Not found in your docs</span></span>`;
+          : res.isError
+            ? `<span class="verdict-badge verdict-abstained">${ICONS.shieldAlert}<span>Search failed</span></span>`
+            : `<span class="verdict-badge verdict-abstained">${ICONS.shieldAlert}<span>Not found in your docs</span></span>`;
 
         const citationPillsHtml =
           isGrounded && Array.isArray(res.citations) && res.citations.length
